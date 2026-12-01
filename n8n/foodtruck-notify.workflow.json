@@ -1,0 +1,204 @@
+{
+  "name": "餐車排班｜LINE OA 推播（每分鐘）",
+  "nodes": [
+    {
+      "id": "n1",
+      "name": "每 1 分鐘",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 1
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "n2",
+      "name": "領取待發推播",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select id, kind, line_user_id, payload, attempts from public.claim_notifications(50);",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": "Supabase n8n_worker（餐車）"
+        }
+      },
+      "alwaysOutputData": false
+    },
+    {
+      "id": "n3",
+      "name": "組出 LINE 訊息",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// =====================================================================\n// 把一筆「待發推播」(notification_outbox) 轉成 LINE Messaging API 的 push 內容\n// 這段程式會原封不動貼進 n8n 的 Code 節點；本機測試：node n8n/format-notification.test.js\n// =====================================================================\nconst LIFF_ID = '2010274155-Q5Mi8MQB';   // 車主端 LIFF（Food-car）\n\nfunction formatNotification(row) {\n  const p = row.payload || {};\n  const url = `https://liff.line.me/${LIFF_ID}?mode=real&org=${encodeURIComponent(p.org_slug || '')}`;\n  const where = [p.venue, p.slot].filter(Boolean).join(' ');\n  const when = p.time_text || '';\n  const org = p.org_name ? `【${p.org_name}】` : '';\n  let text, label = '打開排班';\n  switch (row.kind) {\n    case 'offer':\n      text = `🎉 ${org}遞補成功！\\n${when} ${where} 有空位了\\n請在 ${p.offer_expires_text || '30 分鐘內'} 前按「確認」，逾時會讓給下一位`;\n      label = '立即確認';\n      break;\n    case 'offer_auto_confirmed':\n      text = `✅ ${org}已幫您遞補\\n${when} ${where}\\n記得準時出攤！`;\n      break;\n    case 'offer_expired':\n      text = `⏰ ${org}遞補保留時間已過\\n${when} ${where} 的名額已讓給下一位`;\n      break;\n    case 'session_cancelled':\n      text = `☔ ${org}場次取消通知\\n${when} ${where} 已取消${p.note ? `\\n原因：${p.note}` : ''}`;\n      break;\n    case 'truck_reviewed':\n      text = p.result === 'active'\n        ? `✅ ${org}「${p.truck_name || '您的車'}」已通過審核，現在可以登記場次了`\n        : `⚠️ ${org}「${p.truck_name || '您的車'}」未通過審核${p.note ? `\\n原因：${p.note}` : ''}`;\n      break;\n    case 'reminder':\n      text = `📍 ${org}明日出攤提醒\\n${when} ${where}${p.truck_name ? `\\n車輛：${p.truck_name}` : ''}\\n記得準時到場拍照報到`;\n      break;\n    default:\n      text = `${org}您有一則新通知`;\n  }\n  // 按鈕樣板的文字上限 160 字；超過就改送純文字＋連結\n  const messages = text.length <= 160\n    ? [{ type: 'template', altText: text.slice(0, 400),\n         template: { type: 'buttons', text, actions: [{ type: 'uri', label, uri: url }] } }]\n    : [{ type: 'text', text: `${text}\\n${url}` }];\n  // X-Line-Retry-Key：同一筆通知重試時用同一把鑰匙，LINE 不會重複送達（必須是 UUID 格式）\n  const retryKey = `00000000-0000-4000-8000-${String(row.id).padStart(12, '0')}`;\n  return { id: row.id, to: row.line_user_id || null, retryKey, body: { to: row.line_user_id, messages } };\n}\n\n// n8n：每一筆領到的通知，各自轉成一個 LINE push\nreturn $input.all().map((item) => {\n  const out = formatNotification(item.json);\n  return { json: out };\n});"
+      }
+    },
+    {
+      "id": "n4",
+      "name": "LINE OA 推播",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.line.me/v2/bot/message/push",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "X-Line-Retry-Key",
+              "value": "={{ $json.retryKey }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "",
+          "name": "LINE OA 餐車系統小幫手（Bearer）"
+        }
+      }
+    },
+    {
+      "id": "n5",
+      "name": "判斷成功失敗",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// 依 LINE 回應判斷成功或失敗（200 = 送出；409 = 同一把重試鑰匙已送過，也算成功）\nreturn $input.all().map((item, i) => {\n  const src = $('組出 LINE 訊息').all()[i].json;\n  const status = item.json.statusCode;\n  const ok = !!src.to && (status === 200 || status === 409);\n  let error = null;\n  if (!src.to) error = '沒有 LINE userId';\n  else if (!ok) error = `LINE ${status}: ${JSON.stringify(item.json.body || '').slice(0, 300)}`;\n  return { json: { id: src.id, ok, error } };\n});"
+      }
+    },
+    {
+      "id": "n6",
+      "name": "回報結果",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "select public.mark_notification($1::bigint, $2::boolean, nullif($3, ''));",
+        "options": {
+          "queryReplacement": "={{ [$json.id, $json.ok, $json.error || ''] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "",
+          "name": "Supabase n8n_worker（餐車）"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "每 1 分鐘": {
+      "main": [
+        [
+          {
+            "node": "領取待發推播",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "領取待發推播": {
+      "main": [
+        [
+          {
+            "node": "組出 LINE 訊息",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "組出 LINE 訊息": {
+      "main": [
+        [
+          {
+            "node": "LINE OA 推播",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LINE OA 推播": {
+      "main": [
+        [
+          {
+            "node": "判斷成功失敗",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "判斷成功失敗": {
+      "main": [
+        [
+          {
+            "node": "回報結果",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Taipei",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all"
+  },
+  "active": false
+}

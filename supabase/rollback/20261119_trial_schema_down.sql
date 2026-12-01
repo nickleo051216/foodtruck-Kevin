@@ -5,7 +5,7 @@
 -- =====================================================================
 do $$ begin
   if exists (select 1 from pg_extension where extname = 'pg_cron') then
-    execute $q$select cron.unschedule(jobid) from cron.job where jobname = 'foodtruck-expire-offers'$q$;
+    execute $q$select cron.unschedule(jobid) from cron.job where jobname in ('foodtruck-expire-offers', 'foodtruck-daily-reminders')$q$;
   end if;
 end $$;
 
@@ -22,7 +22,8 @@ drop function if exists
   public.register_for_session(uuid, uuid), public.cancel_registration(uuid, text), public.accept_offer(uuid),
   public.expire_offers(), public.check_in(uuid, text, text), public.generate_sessions(uuid, date),
   public.get_sessions(uuid, date, date), public.my_registrations(uuid, date), public.join_org(text),
-  public.claim_notifications(integer), public.mark_notification(bigint, boolean, text);
+  public.claim_notifications(integer), public.mark_notification(bigint, boolean, text),
+  public.enqueue_reminders();
 
 drop schema if exists private cascade;
 
