@@ -25,6 +25,7 @@
 | D16 | 第 5 步：業主後台怎麼登入、哪些頁改真資料 | **LINE 登入**（2026-11-26 Nick）：新增後台專用 LIFF「Food-car 後台」`2010274155-WuSVZzfK`（Endpoint `/admin`，同一個 `food-car` channel，所以 `line-auth` 不用改）。登入後只有該市集 `org_admins` 名單上的人（或平台管理員）進得來，其他人看到「沒有後台權限」。`?mode=real&org=市集代號` 時，即時總覽（今日排班、KPI）、排班月曆、待審核（新車核准／退回）、場地管理（暫停／開放）改讀真實資料；其他頁面仍是 Demo。Demo 的帳號密碼登入在真實模式停用 | `admin.html` 第二段 `<script>` |
 | D17 | 第 6 步：推播怎麼送 | **資料庫記錄、n8n 發送**（2026-12-01 Nick 確認設計）：資料庫把通知寫進 `notification_outbox`（每則都帶市集代號），n8n 每 1 分鐘用 `n8n_worker` 領取（`claim_notifications`）→ 依種類組成 LINE 按鈕訊息 → 呼叫 Messaging API push（帶 `X-Line-Retry-Key` 防重複）→ 回報（`mark_notification`），失敗最多重試 5 次。新增「前一天提醒」：pg_cron 每天台灣時間 18:00 執行 `enqueue_reminders()`，同一筆登記只提醒一次。推播用 HTTP Request 節點直接呼叫 LINE API（不依賴社群節點的參數格式）。`n8n_worker` 密碼與 n8n 連線由 Nick 自己設定 | `migrations/20261201000600_reminders.sql`、`n8n/` |
 | D18 | 第 4 步：拍照報到 | **前端壓縮後上傳、資料庫把關**（2026-12-02）：真實模式拍照後在手機上壓成 JPEG（長邊 1280px、約 150～400KB），上傳到私密空間 `checkin-photos/市集/車主/日期/`，再呼叫 `check_in` 拿序號（例 `1202-AM-出01`）。時間窗、照片必須是本人上傳、重複按不重複給號都由資料庫判斷；補上「收攤照必須在出攤報到之後」（migration 0700）。真實模式拿掉「範例照片」按鈕。看照片時才產生 10 分鐘有效的臨時連結。登記要等收攤時間窗過了（結束後 90 分鐘）才移到「歷史」。90 天自動刪照片留到 2027-03 前再做（試用期內不會有到期照片） | `liff.html`、`migrations/20261202000700_checkin_order.sql` |
+| D19 | 後台拍照稽核改讀真實照片 | （2026-12-02）`?mode=real` 時讀近 14 天已確認場次與報到紀錄：時間窗過了才算「未報到」（開場後 60 分）或「缺收攤照」（結束後 60 分），避免場次還沒開始就被誤判。縮圖用 10 分鐘臨時連結，點開看大圖。抽查按「看起來 OK／有問題（要填原因）」寫回 `checkins.audit_status / audit_note`，審核人與時間由資料庫自動記錄；車主不能改自己的稽核結果、業主也不能改序號。KPI 文字改為「試用期僅記錄，不扣信用分」（D7）。「提醒補傳」推播留待之後 | `admin.html` |
 
 ## 本機驗證結果（2026-11-19）
 
@@ -33,6 +34,6 @@
 ## 尚未處理（留給後續步驟）
 
 - 第 2 步：`line-auth` 已寫好並通過本機測試（D12）；2026-11-26 已部署到 Kevin'foodtest（2b，v1，verify_jwt=false），外部測試擋得住其他網站、假 token、缺 token；；2c 完成：`liff.html` 在 `?mode=real` 時用 ID Token 換 Supabase 登入，左下角顯示連線檢查（LIFF / openid / OA 連結 / Supabase 登入 / 加入市集）；待 Nick 手機實測（2d）
-- 第 4 步：照片 90 天清除（需透過 Storage API 刪檔，最早 2027-03 才會有到期照片）；後台「拍照稽核」頁改讀真實照片
+- 第 4 步：照片 90 天清除（需透過 Storage API 刪檔，最早 2027-03 才會有到期照片）
 - 第 6 步：n8n 用 `n8n_worker` 帳號呼叫 `claim_notifications` / `mark_notification` 發 LINE OA 推播；每日 ping 防止免費專案暫停
 - 預留表：`credit_events`、`payments`、`private_events`、`truck_change_requests`
