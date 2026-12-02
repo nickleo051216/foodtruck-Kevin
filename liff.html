@@ -2532,7 +2532,8 @@
         <div class="shot-drop-text">點這裡拍照</div>
         <div class="shot-drop-hint">手機會開相機，電腦可選擇圖片檔</div>
       </div>
-      <button class="shot-sample" onclick="useSamplePhoto()">沒帶手機？用範例照片</button>`;
+      ${REAL_DATA ? '<div class="shot-drop-hint" style="text-align:center;margin-top:8px;">請拍攝現場照片，報到時間以系統收到照片的時間為準</div>'
+                  : '<button class="shot-sample" onclick="useSamplePhoto()">沒帶手機？用範例照片</button>'}`;
   }
 
   function setCheckinConfirmEnabled(on) {
@@ -2620,6 +2621,7 @@
 
   function doCheckin() {
     if (!_checkinContext || !_checkinContext.photo) return;
+    if (REAL_DATA) { realDoCheckin(_checkinContext); return; }
     const { sessionKey, kind, photo } = _checkinContext;
     const stamp = formatNow();
 
@@ -2645,9 +2647,10 @@
   }
 
   // 檢視已上傳的照片（報到 + 收攤並列）
-  function openShotView(sessionKey) {
+  async function openShotView(sessionKey) {
     const rec = getCheckin(sessionKey);
     if (!rec) return;
+    if (REAL_DATA) { await Promise.all([realSignedPhoto(rec.in), realSignedPhoto(rec.out)]); }
     const [venue, date, slot] = sessionKey.split('|');
     const [, mm, dd] = date.split('-');
 
@@ -4335,7 +4338,8 @@
       .filter((r) => ['confirmed', 'waitlisted', 'offered'].includes(r.status))
       .map((r) => {
         const code = codeByLabel[`${r.venue_name}|${r.slot_label}`] || r.slot_label;
-        const ended = new Date(r.ends_at).getTime() < Date.now();
+        // 結束後還有 60 分鐘可以拍收攤照，等時間窗過了才移到「歷史」（多留 30 分鐘緩衝）
+        const ended = new Date(r.ends_at).getTime() + 90 * 60 * 1000 < Date.now();
         const base = { id: r.registration_id, realSessionId: r.session_id, truckId: r.truck_id,
                        sessionKey: `${r.venue_name}|${r.date}|${code}`, registeredAt: '—' };
         if (r.status === 'confirmed') return { ...base, status: ended ? 'completed' : 'confirmed' };
@@ -4344,12 +4348,87 @@
         return { ...base, status: 'promoted', promotedAt: new Date(r.offer_expires_at).getTime() - 30 * 60 * 1000 };
       });
 
+    // 3b. 我的報到紀錄（第 4 步）
+    await realLoadCheckins();
+
     // 4. 場次：本月、下個月，加上「我的登記」所在的月份
     Object.keys(SESSIONS).forEach((k) => delete SESSIONS[k]);
     const months = new Set([THIS_MONTH, _monthOffset(1), STATE.currentMonth]);
     MY_REGISTRATIONS.forEach((r) => months.add(r.sessionKey.split('|')[1].slice(0, 7)));
     await Promise.all([...months].map(realLoadMonth));
     REAL_DATA = true;
+  }
+
+  // ---------- 第 4 步：拍照報到 ----------
+  // 讀取我的報到紀錄 → CHECKINS（畫面原本的格式：{ in:{at,photo}, out:{at,photo} }）
+  async function realLoadCheckins() {
+    const { data, error } = await SUPABASE.from('checkins')
+      .select('registration_id,kind,display_code,created_at,photos(storage_path)')
+      .eq('org_id', REAL_ORG.id).eq('vendor_id', SB_USER_ID);
+    if (error) throw error;
+    CHECKINS = {};
+    (data || []).forEach((c) => {
+      const r = MY_REGISTRATIONS.find((x) => x.id === c.registration_id);
+      if (!r) return;
+      const t = new Date(c.created_at).toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false });
+      if (!CHECKINS[r.sessionKey]) CHECKINS[r.sessionKey] = { in: null, out: null };
+      CHECKINS[r.sessionKey][c.kind] = { at: `${t} · ${c.display_code}`, photo: null,
+                                         path: c.photos && c.photos.storage_path, code: c.display_code };
+    });
+  }
+
+  // 壓縮成 JPEG：長邊最多 1280px，品質由 0.72 往下調到 400KB 以內（上限 2MB）
+  function compressPhoto(dataUrl) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, 1280 / Math.max(img.width, img.height));
+        const c = document.createElement('canvas');
+        c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale);
+        c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+        const tryQ = (q) => c.toBlob((b) => {
+          if (!b) return reject(new Error('照片處理失敗'));
+          if (b.size > 400 * 1024 && q > 0.4) return tryQ(q - 0.12);
+          resolve(b);
+        }, 'image/jpeg', q);
+        tryQ(0.72);
+      };
+      img.onerror = () => reject(new Error('讀不到這張照片，請重拍'));
+      img.src = dataUrl;
+    });
+  }
+
+  async function realDoCheckin(ctx) {
+    const btn = document.getElementById('checkinConfirmBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '上傳中…'; }
+    try {
+      const blob = await compressPhoto(ctx.photo);
+      const date = ctx.sessionKey.split('|')[1];
+      const path = `${REAL_ORG.id}/${SB_USER_ID}/${date}/${ctx.kind}-${Date.now()}.jpg`;
+      const up = await SUPABASE.storage.from('checkin-photos').upload(path, blob, { contentType: 'image/jpeg', upsert: false });
+      if (up.error) throw up.error;
+      const { data, error } = await SUPABASE.rpc('check_in', { p_registration_id: ctx.regId, p_kind: ctx.kind, p_storage_path: path });
+      if (error) throw error;
+      if (!data || !data.ok) {
+        showToast((data && data.message) || '報到失敗', 'error');
+        if (btn) { btn.disabled = false; btn.textContent = KIND_TEXT[ctx.kind].btn; }
+        return;
+      }
+      closeCheckinModal();
+      showToast(`${data.message}（${Math.round(blob.size / 1024)} KB）`, 'success');
+      if (ctx.kind === 'in') setTimeout(() => showToast('收攤後記得再拍一張場地照', 'info'), 2600);
+      await realRefresh();
+    } catch (e) {
+      showToast('上傳失敗，請再試一次（' + (e.message || e) + '）', 'error');
+      if (btn) { btn.disabled = false; btn.textContent = KIND_TEXT[ctx.kind].btn; }
+    }
+  }
+
+  // 照片是私密的：要看的時候才產生 10 分鐘有效的臨時連結
+  async function realSignedPhoto(rec) {
+    if (!rec || rec.photo || !rec.path) return;
+    const { data } = await SUPABASE.storage.from('checkin-photos').createSignedUrl(rec.path, 600);
+    if (data && data.signedUrl) rec.photo = data.signedUrl;
   }
 
   // 換月到還沒載入的月份：先回傳空的，載入完再重畫
