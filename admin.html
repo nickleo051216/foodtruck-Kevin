@@ -4511,6 +4511,145 @@ async function aToggleVenue(id) {
   await aRefreshAll();
 }
 
+// ---------- 拍照稽核（第 4 步之後：讀真實照片） ----------
+let A_PHOTO_RECORDS = [];
+let A_PHOTO_URLS = {};          // storage_path → 臨時連結（10 分鐘）
+let _aSampleSeed = 0;
+
+async function aLoadPhotoRecords() {
+  const today = iso(0), from = iso(-13);
+  const [{ data: regs, error: e1 }, { data: cks, error: e2 }] = await Promise.all([
+    ASB.from('registrations')
+      .select('id,trucks(name,kind),vendors(display_name),sessions!inner(date,starts_at,ends_at,venue_id,slot_id)')
+      .eq('org_id', A_ORG.id).eq('status', 'confirmed')
+      .gte('sessions.date', from).lte('sessions.date', today),
+    ASB.from('checkins')
+      .select('id,registration_id,kind,display_code,created_at,audit_status,audit_note,photos(storage_path)')
+      .eq('org_id', A_ORG.id).gte('created_at', new Date(Date.now() - 16 * 86400000).toISOString()),
+  ]);
+  if (e1 || e2) throw (e1 || e2);
+  const now = Date.now();
+  const hm = (t) => new Date(t).toLocaleTimeString('zh-TW', { timeZone: 'Asia/Taipei', hour: '2-digit', minute: '2-digit', hour12: false });
+  A_PHOTO_RECORDS = (regs || []).filter((r) => r.sessions && new Date(r.sessions.starts_at).getTime() - 30 * 60000 <= now).map((r) => {
+    const s = r.sessions;
+    const v = A_VENUES.find((x) => x.id === s.venue_id) || {}, sl = A_SLOTS.find((x) => x.id === s.slot_id) || {};
+    const ci = (cks || []).find((c) => c.registration_id === r.id && c.kind === 'in');
+    const co = (cks || []).find((c) => c.registration_id === r.id && c.kind === 'out');
+    const [, mm, dd] = s.date.split('-');
+    return {
+      regId: r.id, venue: v.name || '—', slot: sl.label || '', date: `${+mm}/${+dd}`,
+      back: Math.round((new Date(iso(0)) - new Date(s.date)) / 86400000),
+      emoji: r.trucks && r.trucks.kind === 'stall' ? '⛺' : '🚚',
+      name: `${(r.trucks && r.trucks.name) || '—'}（${(r.vendors && r.vendors.display_name) || '—'}）`,
+      hasIn: !!ci, hasOut: !!co,
+      inAt: ci ? `${+mm}/${+dd} ${hm(ci.created_at)}` : null, outAt: co ? `${+mm}/${+dd} ${hm(co.created_at)}` : null,
+      inCode: ci && ci.display_code, outCode: co && co.display_code,
+      inPath: ci && ci.photos && ci.photos.storage_path, outPath: co && co.photos && co.photos.storage_path,
+      checkinIds: [ci && ci.id, co && co.id].filter(Boolean),
+      audit: (ci && ci.audit_status === 'flagged') || (co && co.audit_status === 'flagged') ? 'flagged'
+           : (ci && ci.audit_status === 'ok') ? 'ok' : 'unreviewed',
+      // 時間窗過了才算異常：出攤＝開場後 60 分；收攤＝結束後 60 分
+      inClosed: now > new Date(s.starts_at).getTime() + 60 * 60000,
+      outClosed: now > new Date(s.ends_at).getTime() + 60 * 60000,
+    };
+  });
+  // 一次拿所有照片的臨時連結
+  const paths = A_PHOTO_RECORDS.flatMap((r) => [r.inPath, r.outPath]).filter(Boolean);
+  A_PHOTO_URLS = {};
+  if (paths.length) {
+    const { data } = await ASB.storage.from('checkin-photos').createSignedUrls(paths, 600);
+    (data || []).forEach((x) => { if (x.signedUrl && x.path) A_PHOTO_URLS[x.path] = x.signedUrl; });
+  }
+}
+
+function aPhotoThumb(r, kind) {
+  const path = kind === 'out' ? r.outPath : r.inPath, url = path && A_PHOTO_URLS[path];
+  const at = kind === 'out' ? r.outAt : r.inAt, code = kind === 'out' ? r.outCode : r.inCode;
+  const label = `${kind === 'out' ? '收攤' : '報到'} ${at ? at.split(' ')[1] : '—'}`;
+  if (!url) return `<div style="flex:1; background:#f3f4f6; display:flex; align-items:center; justify-content:center; font-size:11px; color:var(--text-3); border-right:1px solid #e5e7eb;">${kind === 'out' ? '未傳收攤照' : '未報到'}</div>`;
+  return `<a href="${url}" target="_blank" rel="noopener" title="${aEsc(code || '')}" style="flex:1; position:relative; display:block; border-right:1px solid rgba(0,0,0,.15);">
+    <img src="${url}" alt="${label}" loading="lazy" style="width:100%; height:100%; object-fit:cover; display:block;">
+    <span style="position:absolute; left:5px; bottom:4px; font-size:9.5px; color:#fff; text-shadow:0 1px 2px rgba(0,0,0,.8);">${label}</span></a>`;
+}
+
+async function aRenderPhotoAudit(reshuffle) {
+  const kpi = document.getElementById('photoKpis'), list = document.getElementById('photoIssueList'), sl = document.getElementById('photoSampleList');
+  if (reshuffle) _aSampleSeed++;
+  else {
+    if (list) list.innerHTML = '<div style="padding:24px; text-align:center; color:var(--text-3);">讀取中…</div>';
+    try { await aLoadPhotoRecords(); } catch (e) { showToast('讀取照片紀錄失敗：' + (e.message || e), 'danger'); return; }
+  }
+  const R = A_PHOTO_RECORDS;
+  const noIn = R.filter((r) => !r.hasIn && r.inClosed);
+  const noOut = R.filter((r) => r.hasIn && !r.hasOut && r.outClosed);
+  const finished = R.filter((r) => r.outClosed || (r.hasIn && r.hasOut));
+  const complete = finished.filter((r) => r.hasIn && r.hasOut).length;
+  const rate = finished.length ? Math.round(complete / finished.length * 100) : 0;
+  if (kpi) kpi.innerHTML = `
+    <div class="kpi-card"><div class="kpi-label">近 14 天出攤場次</div><div class="kpi-value">${R.length}</div><div class="kpi-delta neutral">兩張照片都完成 ${complete} 場</div></div>
+    <div class="kpi-card"><div class="kpi-label">完成率</div><div class="kpi-value" style="color:${rate >= 85 ? 'var(--success)' : 'var(--warn)'};">${finished.length ? rate + '%' : '—'}</div><div class="kpi-delta neutral">只算已經結束的場次</div></div>
+    <div class="kpi-card"><div class="kpi-label">未報到</div><div class="kpi-value" style="color:var(--danger);">${noIn.length}</div><div class="kpi-delta neutral">試用期僅記錄，不扣信用分</div></div>
+    <div class="kpi-card"><div class="kpi-label">缺收攤照</div><div class="kpi-value" style="color:var(--warn);">${noOut.length}</div><div class="kpi-delta neutral">僅記錄，暫不扣分</div></div>`;
+  const issues = [...noIn, ...noOut].sort((a, b) => a.back - b.back).slice(0, 30);
+  const cnt = document.getElementById('photoIssueCount');
+  if (cnt) cnt.textContent = noIn.length + noOut.length;
+  if (list) list.innerHTML = issues.length ? issues.map((r) => {
+    const isNoIn = !r.hasIn;
+    return `<div style="display:flex; align-items:center; gap:12px; padding:12px 16px; border-bottom:1px solid var(--border);">
+      <span style="font-size:22px;">${r.emoji}</span>
+      <div style="flex:1; min-width:0;"><div style="font-weight:700; font-size:14px;">${aEsc(r.name)}</div>
+        <div style="font-size:11.5px; color:var(--text-3);">${r.date} · ${aEsc(r.venue)} ${aEsc(r.slot)}${r.inAt ? ` · 到場 ${r.inAt}（${aEsc(r.inCode)}）` : ''}</div></div>
+      <span class="badge ${isNoIn ? 'danger' : 'warn'}" style="white-space:nowrap;">${isNoIn ? '未報到' : '缺收攤照'}</span>
+    </div>`;
+  }).join('') : `<div style="padding:30px; text-align:center; color:var(--text-3);">近 14 天沒有異常 👍</div>`;
+  // 抽查：從兩張都有的場次隨機挑 4 筆（還沒標記過的優先）
+  const pool = R.filter((r) => r.hasIn).sort((a, b) => (a.audit === 'unreviewed' ? 0 : 1) - (b.audit === 'unreviewed' ? 0 : 1));
+  const picks = [];
+  const used = new Set();
+  for (let i = 0; i < Math.min(4, pool.length); i++) {
+    let idx = Math.floor(seedRand(`real-${DEMO_D}-${_aSampleSeed}-${i}`) * pool.length);
+    while (used.has(idx)) idx = (idx + 1) % pool.length;
+    used.add(idx); picks.push(pool[idx]);
+  }
+  const auditBadge = (a) => a === 'ok' ? '<span class="badge success" style="font-size:10px;">已看過</span>'
+    : a === 'flagged' ? '<span class="badge danger" style="font-size:10px;">有問題</span>' : '';
+  if (sl) sl.innerHTML = picks.length ? `<div style="display:grid; grid-template-columns:repeat(auto-fill,minmax(min(210px,100%),1fr)); gap:12px; padding:14px 16px;">
+    ${picks.map((r) => `<div style="border:1px solid var(--border); border-radius:10px; overflow:hidden;">
+      <div style="display:flex; height:110px;">${aPhotoThumb(r, 'in')}${aPhotoThumb(r, 'out')}</div>
+      <div style="padding:9px 11px;">
+        <div style="font-weight:700; font-size:13px;">${r.emoji} ${aEsc(r.name)} ${auditBadge(r.audit)}</div>
+        <div style="font-size:11px; color:var(--text-3); margin-top:2px;">${r.date} · ${aEsc(r.venue)} ${aEsc(r.slot)}</div>
+        <div style="display:flex; gap:6px; margin-top:8px;">
+          <button class="btn sm" style="flex:1;" onclick="aAuditPhoto('${r.regId}','ok')">看起來 OK</button>
+          <button class="btn sm danger" style="flex:1;" onclick="aAuditPhoto('${r.regId}','flagged')">有問題</button>
+        </div></div></div>`).join('')}</div>`
+    : `<div style="padding:30px; text-align:center; color:var(--text-3);">近 14 天還沒有報到照片</div>`;
+  const badge = document.getElementById('navBadgePhotos');
+  if (badge) { const n = noIn.length + noOut.length; badge.textContent = n; badge.style.display = n ? '' : 'none'; }
+}
+
+// 稽核結果寫回資料庫（checkins.audit_status / audit_note；審核人與時間由資料庫自動記錄）
+async function aAuditPhoto(regId, status) {
+  const r = A_PHOTO_RECORDS.find((x) => x.regId === regId);
+  if (!r || !r.checkinIds.length) return;
+  let note = null;
+  if (status === 'flagged') {
+    note = prompt(`「${r.name}」${r.date} 的照片哪裡有問題？（會記錄下來）`, '照片看不出是現場');
+    if (note === null) return;
+  }
+  const { error } = await ASB.from('checkins').update({ audit_status: status, audit_note: note }).in('id', r.checkinIds);
+  if (error) { showToast('儲存失敗：' + error.message, 'danger'); return; }
+  r.audit = status;
+  showToast(status === 'ok' ? '已標記為正常' : '已標記有問題並記錄原因', status === 'ok' ? 'success' : 'info');
+  aRenderPhotoAudit(true);
+}
+
+const _demoRenderPhotoAudit = renderPhotoAudit;
+renderPhotoAudit = function (reshuffle) {
+  if (!A_ORG) return _demoRenderPhotoAudit(reshuffle);
+  aRenderPhotoAudit(reshuffle);
+};
+
 // ---------- KPI ----------
 function aUpdateKpis() {
   const vals = document.querySelectorAll('.kpi-card .kpi-value'), deltas = document.querySelectorAll('.kpi-card .kpi-delta');
@@ -4549,12 +4688,13 @@ if (ADMIN_REAL) {
       return;
     }
     renderTodaySchedule(); renderCalGrid(); renderNewTruckReviews(); aRenderVenues(); aUpdateKpis();
+    aRenderPhotoAudit();   // 拍照稽核：先算好側欄的異常數字
     const sub = document.getElementById('pageTitleSub');
     const logo = document.querySelector('.sidebar-logo-text small');
     if (logo) logo.textContent = `🔌 真實資料 · ${A_ORG.name}`;
     if (sub) sub.textContent = `${twDateLabel(DEMO_NOW)} · ${A_ORG.name}`;
     PAGE_TITLES.overview[1] = `${twDateLabel(DEMO_NOW)} · ${A_ORG.name}`;
-    showToast(`已登入 ${A_ORG.name}（真實資料：總覽、月曆、待審核、場地）`, 'success');
+    showToast(`已登入 ${A_ORG.name}（真實資料：總覽、月曆、待審核、場地、拍照稽核）`, 'success');
   })();
 }
 </script>
