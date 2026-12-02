@@ -81,3 +81,42 @@ if (r.ok) await supabase.auth.setSession(r.session); // 之後就能呼叫 join_
 
 在 Supabase → Edge Functions 刪除 `line-auth`。前端預設就是 Demo 模式，不受影響。
 已建立的車主帳號可在 Authentication → Users 刪除（`vendors` 會跟著刪除）。
+
+---
+
+## 第 6 步：LINE OA 推播（n8n）
+
+> 決策：D17
+
+```
+資料庫（遞補、取消、審核、前一天提醒）→ notification_outbox
+   → n8n 每 1 分鐘：claim_notifications(50) → 組 LINE 訊息 → push → mark_notification
+```
+
+| 路徑 | 內容 |
+|---|---|
+| `migrations/20261201000600_reminders.sql` | 通知帶市集代號；`enqueue_reminders()`＋每天 18:00 排程 |
+| `../n8n/foodtruck-notify.workflow.json` | n8n 匯入檔（6 個節點，預設**未啟用**） |
+| `../n8n/format-notification.js` | 訊息格式（與工作流裡的程式相同），測試：`node n8n/format-notification.test.js` |
+
+### Nick 要自己做的設定（密碼不經過任何對話）
+
+1. **設定 `n8n_worker` 密碼**：Supabase → SQL Editor
+   ```sql
+   alter role n8n_worker with login password '（自己產生的長密碼，至少 24 字）';
+   ```
+2. **n8n 建立 Postgres 憑證**，名稱：`Supabase n8n_worker（餐車）`
+   - Host／Port：Supabase → **Connect** → **Session pooler** 顯示的主機與 5432
+   - Database：`postgres`
+   - User：`n8n_worker.qavmukksnebhjqxgudnw`（pooler 的帳號要加 `.專案代號`）
+   - Password：第 1 步設定的密碼；SSL：`require`
+3. **n8n 建立 Header Auth 憑證**，名稱：`LINE OA 餐車系統小幫手（Bearer）`
+   - Name：`Authorization`
+   - Value：`Bearer （@266rvwxa 的 Channel access token）`
+4. 匯入 `n8n/foodtruck-notify.workflow.json`，兩個 Postgres 節點與 LINE 節點選好上面的憑證 → 手動執行一次 → 沒問題再按 **Active**
+
+### 還原
+
+- n8n：把工作流關掉（Inactive）
+- 資料庫：`select cron.unschedule('foodtruck-daily-reminders');`，需要時 `drop function public.enqueue_reminders();`
+- 收回 n8n 權限：`alter role n8n_worker nologin;`
