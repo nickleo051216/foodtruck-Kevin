@@ -4174,7 +4174,7 @@
 // 登入：用 LINE（後台專用 LIFF「Food-car 後台」）→ line-auth 換 Supabase 身分
 //       → 只有該市集 org_admins 名單裡的人（或平台管理員）才能進來
 // 真實資料的頁面：即時總覽（今日排班）、排班月曆、待審核（新車）、場地管理
-// 其他頁面（拍照稽核、對帳、信用、報表…）仍是 Demo 資料
+// 拍照稽核也已接真資料；其餘還是 Demo 的頁面與區塊，在真實模式由 aHideDemoBlocks() 藏起來
 // =====================================================================
 // 從 liff.line.me 開啟時，LINE 會先把網址參數包進 liff.state（例：?liff.state=%3Fmode%3Dreal），
 // 等 liff.init() 之後才還原，所以兩個地方都要看
@@ -4665,7 +4665,6 @@ function aUpdateKpis() {
   if (deltas[1]) { deltas[1].textContent = '今天以後的候補'; deltas[1].className = 'kpi-delta neutral'; }
   if (vals[2]) vals[2].textContent = NEW_TRUCK_REVIEWS.length;
   if (deltas[2]) { deltas[2].textContent = NEW_TRUCK_REVIEWS.length ? `最早：${NEW_TRUCK_REVIEWS[0].time}` : '沒有待審核'; deltas[2].className = 'kpi-delta neutral'; }
-  if (deltas[3]) deltas[3].textContent = '（Demo 資料）';
   const navBadge = document.querySelector(".nav-item[onclick*=\"'review'\"] .nav-badge");
   if (navBadge) { navBadge.textContent = NEW_TRUCK_REVIEWS.length; navBadge.style.display = NEW_TRUCK_REVIEWS.length ? '' : 'none'; }
 }
@@ -4675,8 +4674,59 @@ async function aRefreshAll() {
   renderTodaySchedule(); renderCalGrid(); renderNewTruckReviews(); aRenderVenues(); aUpdateKpis();
 }
 
+// ---------- 真實模式：藏起還沒接真資料的區塊（2026-12-07，D20） ----------
+// 只在 ?mode=real 執行；Demo 模式完全不受影響。
+// 藏的是「畫面」，程式碼都還在，之後接上真資料再拿掉對應的那一行即可。
+function aHideDemoBlocks() {
+  const css = document.createElement('style');
+  css.textContent = `
+    html.admin-real .a-demo-hide { display:none !important; }
+    html.admin-real .review-actions button[onclick*="gotoPage('trucks')"] { display:none !important; }
+  `;
+  document.head.appendChild(css);
+  document.documentElement.classList.add('admin-real');
+  const hide = (el) => el && el.classList.add('a-demo-hide');
+
+  // 1) 側欄：只留 總覽 / 月曆 / 待審核 / 場地管理 / 拍照稽核
+  ['trucks', 'rules', 'events', 'credit', 'payment', 'reports', 'settings'].forEach((p) => {
+    hide(document.querySelector(`.nav-item[onclick*="'${p}'"]`));
+  });
+  // 分組標題底下如果都藏光了，標題一起藏
+  document.querySelectorAll('.sidebar-section').forEach((sec) => {
+    let n = sec.nextElementSibling, visible = false;
+    while (n && !n.classList.contains('sidebar-section')) {
+      if (n.classList.contains('nav-item') && !n.classList.contains('a-demo-hide')) visible = true;
+      n = n.nextElementSibling;
+    }
+    if (!visible) hide(sec);
+  });
+
+  // 2) 上方按鈕：只留登出
+  ['openAdminNotif', 'runExport', 'openBroadcast'].forEach((fn) => {
+    hide(document.querySelector(`.topbar-actions button[onclick*="${fn}"]`));
+  });
+
+  // 3) 即時總覽：藏「信用觀察名單」KPI、右側「異常警示／場地容量熱度」，今日排班改成整排
+  hide(document.querySelectorAll('#page-overview .kpi-card')[3]);
+  const cardByTitle = (root, text) => [...root.querySelectorAll('.card-title')]
+    .find((t) => t.textContent.includes(text))?.closest('.card');
+  const ov = document.getElementById('page-overview');
+  const alertCard = cardByTitle(ov, '異常警示');
+  const rightCol = alertCard && alertCard.parentElement;
+  if (rightCol && rightCol !== ov) {
+    hide(rightCol);
+    rightCol.parentElement.style.gridTemplateColumns = '1fr';
+  }
+
+  // 4) 待審核：只留「新增餐車申請」
+  const rv = document.getElementById('page-review');
+  hide(cardByTitle(rv, '待審核修改申請'));
+  hide(cardByTitle(rv, '最近自動生效'));
+}
+
 // ---------- 啟動 ----------
 if (ADMIN_REAL) {
+  aHideDemoBlocks();   // 一進來就藏，避免假資料閃一下
   // 登出改成 LINE 登出；Demo 密碼登入在真實模式停用
   doLogout = function () { if (confirm('確定要登出後台嗎？')) aLogout(); };
   (async () => {
